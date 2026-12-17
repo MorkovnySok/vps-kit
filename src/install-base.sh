@@ -68,7 +68,7 @@ export DEBIAN_FRONTEND=noninteractive
 log() { printf '\n\033[1;34m[vps-kit]\033[0m %s\n' "$*"; }
 log 'Installing dependencies'
 apt-get update -y
-apt-get install -y ca-certificates curl gnupg python3 git jq openssh-client openssh-server util-linux apt-transport-https
+apt-get install -y ca-certificates curl gnupg python3 python3-cryptography python3-dotenv git jq openssh-client openssh-server util-linux apt-transport-https
 
 if [[ -z "$PUBLIC_IP" ]]; then
   PUBLIC_IP="$(curl -4fsSL --max-time 7 https://api.ipify.org || true)"

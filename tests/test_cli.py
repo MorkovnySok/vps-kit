@@ -23,7 +23,7 @@ CLI = ROOT / 'src/vpsctl.py'
 
 
 class Terminal:
-    def __init__(self, args, env):
+    def __init__(self, args, env, cwd=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
 
@@ -33,7 +33,7 @@ class Terminal:
 
         self.proc = subprocess.Popen([sys.executable, '-u', str(CLI), *args],
                                      stdin=slave, stdout=slave, stderr=slave, env=env,
-                                     preexec_fn=attach)
+                                     preexec_fn=attach, cwd=cwd)
         os.close(slave)
         self.output = b''
         self.position = 0
@@ -97,9 +97,9 @@ class CliTests(unittest.TestCase):
                         VPSKIT_HOST_KEY=str(self.p/'host.pub'),
                         PATH=f'{self.bin}:{ROOT}/tests/mockbin:' + os.environ['PATH'])
 
-    def cli(self, *args):
+    def cli(self, *args, cwd=None):
         return subprocess.run([sys.executable, str(CLI), *args], env=self.env,
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True, timeout=5, cwd=cwd)
 
     def terminal(self, *args, arrows=False):
         env = dict(self.env, TERM='xterm' if arrows else 'dumb')
@@ -122,7 +122,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((self.p/'apps/myapp/shared/.env').exists())
 
     def test_help_topics_and_no_terminal(self):
-        for topic in [(), ('project',), ('project', 'add'), ('workflow',), ('github',),
+        for topic in [(), ('vapid',), ('project',), ('project', 'add'), ('workflow',), ('github',),
                       ('github', 'configure'), ('registry',), ('registry', 'login'), ('status',), ('doctor',)]:
             result = self.cli('help', *topic)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -132,6 +132,103 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(self.cli('project', 'add', '--interactive').returncode, 0)
         self.assertNotEqual(self.cli('workflow').returncode, 0)
         self.assert_not_created()
+
+    def test_vapid_creates_matching_raw_p256_keys_without_logging(self):
+        import base64
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        path = self.p / '.env'
+        self.assertNotEqual(self.cli('vapid', cwd=self.p).returncode, 0)
+        self.assertFalse(path.exists())
+        result = self.cli('vapid', '--subject', 'admin@example.org', cwd=self.p)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        original = path.read_bytes()
+        values = dict(line.split('=', 1) for line in path.read_text().splitlines())
+        self.assertEqual(values['VAPID_SUBJECT'], 'mailto:admin@example.org')
+        secret = values['VAPID_PRIVATE_KEY']
+        public = values['VAPID_PUBLIC_KEY']
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertRegex(secret, r'^[A-Za-z0-9_-]{43}$')
+        self.assertRegex(public, r'^[A-Za-z0-9_-]{87}$')
+        scalar = int.from_bytes(base64.urlsafe_b64decode(secret + '='), 'big')
+        key = ec.derive_private_key(scalar, ec.SECP256R1())
+        self.assertEqual(key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint),
+                         base64.urlsafe_b64decode(public + '='))
+        result = self.cli('vapid', cwd=self.p)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertEqual(original, path.read_bytes())
+
+    def test_vapid_managed_project_and_release_keep_the_same_env(self):
+        self.assertEqual(self.add('myapp', '--no-caddy').returncode, 0)
+        base = self.p / 'apps/myapp'
+        path = base / 'shared/.env'
+        release = base / 'releases/abcdef'
+        release.mkdir()
+        (release / '.env').symlink_to(path)
+        (base / 'current').symlink_to(release)
+        prefix = b"# settings\r\nOTHER='line 1\r\nVAPID_SUBJECT=inside value'\r\n"
+        path.write_bytes(prefix + b"VAPID_PUBLIC_KEY=  # keep\r\nexport VAPID_PRIVATE_KEY=''\r\n"
+                         b"VAPID_SUBJECT=https://example.org/contact")
+        owner = path.stat().st_uid, path.stat().st_gid
+        for directory in [base / 'current', base, base / 'shared']:
+            result = self.cli('vapid', cwd=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(owner, (path.stat().st_uid, path.stat().st_gid))
+            self.assertTrue((release / '.env').is_symlink())
+            self.assertFalse((base / '.env').exists())
+            content = path.read_bytes()
+            self.assertTrue(content.startswith(prefix))
+            self.assertIn(b'  # keep\r\nexport VAPID_PRIVATE_KEY=', content)
+            self.assertTrue(content.endswith(b'VAPID_SUBJECT=https://example.org/contact'))
+            if directory == base / 'current':
+                original = content
+            self.assertEqual(content, original)
+
+    def test_vapid_rejects_unsafe_or_ambiguous_inputs_without_changes(self):
+        path = self.p / '.env'
+        for text in ['VAPID_PUBLIC_KEY=alone', 'VAPID_PRIVATE_KEY=secret',
+                     'VAPID_PRIVATE_KEY=secret=\nVAPID_PUBLIC_KEY=bad=',
+                     'VAPID_PUBLIC_KEY=\nVAPID_PUBLIC_KEY=',
+                     'VAPID_SUBJECT=mailto:other@example.com']:
+            path.write_text(text)
+            result = self.cli('vapid', '--subject', 'admin@example.org', cwd=self.p)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('secret', result.stdout + result.stderr)
+            self.assertEqual(path.read_text(), text)
+        path.write_text('OTHER=safe')
+        result = self.cli('vapid', '--subject', 'admin@example.org\nEXTRA=1', cwd=self.p)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_text(), 'OTHER=safe')
+        path.unlink()
+        path.symlink_to(self.config)
+        original = self.config.read_bytes()
+        self.assertNotEqual(self.cli('vapid', '--subject', 'admin@example.org', cwd=self.p).returncode, 0)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_vapid_prompt_and_no_trailing_newline(self):
+        path = self.p / '.env'
+        path.write_text('KEEP=unchanged')
+        t = Terminal(('vapid',), self.env, cwd=self.p)
+        self.addCleanup(t.close)
+        t.answer('Контакт для Web Push', 'test@example.org')
+        self.assertEqual(t.finish(), 0, t.output.decode())
+        self.assertTrue(path.read_text().startswith('KEEP=unchanged\nVAPID_PUBLIC_KEY='))
+        self.assertIn('VAPID_SUBJECT=mailto:test@example.org', path.read_text())
+
+    def test_vapid_keeps_edits_made_during_contact_prompt(self):
+        path = self.p / '.env'
+        path.write_text('KEEP=initial')
+        t = Terminal(('vapid',), self.env, cwd=self.p)
+        self.addCleanup(t.close)
+        t.read_until('Контакт для Web Push')
+        path.write_text('KEEP=edited')
+        t.send('test@example.org\n')
+        self.assertNotEqual(t.finish(), 0)
+        self.assertEqual(path.read_text(), 'KEEP=edited')
 
     def test_wizard_validation_edit_and_create(self):
         (self.p/'projects').mkdir()

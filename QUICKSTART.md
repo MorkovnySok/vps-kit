@@ -37,6 +37,13 @@ vpsctl workflow myapp --output "$HOME/deploy-myapp.yml"
 
 Для `registry login` введи GitHub PAT (classic) с `read:packages` на запрос Docker Password. Production-переменные остаются в `.env` на сервере.
 
+Для приложения с Web Push можно сразу создать ключи в `shared/.env`. Команда спросит контактный email, если он ещё не задан. Повторный запуск сохранит ключи.
+
+```bash
+cd /opt/apps/myapp
+sudo vpsctl vapid
+```
+
 ## В репозитории приложения на своём компьютере
 
 1. В Compose публикуй веб-порт как `127.0.0.1:8081:ВНУТРЕННИЙ_ПОРТ`, где `8081` — порт из мастера. Для БД используй именованные volumes.

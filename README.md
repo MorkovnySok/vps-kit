@@ -129,6 +129,30 @@ sudo nano /opt/apps/myapp/shared/.env
 
 Если Compose требует переменные вида `${DB_PASSWORD:?}`, добавь **в корень репозитория приложения** `.env.ci` с безопасными заглушками для сборки. Workflow загружает его как shell-файл; простой формат `KEY=value` подходит. Не помещай туда production-пароли или токены. Смотри [пример Compose](examples/compose.yaml) и [пример .env.ci](examples/.env.ci).
 
+### Ключи Web Push
+
+Если приложение отправляет Web Push, перейди в каталог проекта и выполни одну команду.
+
+```bash
+cd /opt/apps/myapp
+sudo vpsctl vapid
+```
+
+Если контакт ещё не задан, команда спросит email или HTTPS-адрес. Для запуска без вопросов укажи его сразу.
+
+```bash
+sudo vpsctl vapid --subject admin@example.org
+```
+
+Для зарегистрированного проекта из его корня, `shared` или `current` команда обновит `/opt/apps/myapp/shared/.env`. Ссылки в релизах сохранятся. В обычном каталоге проекта команда создаст или обновит `./.env`. Если у тебя есть права на каталог и файл, можно запустить без `sudo`.
+
+- `VAPID_PUBLIC_KEY` и `VAPID_PRIVATE_KEY` содержат ключи P-256 в формате Base64URL без дополнения.
+- `VAPID_SUBJECT` содержит контакт, например `mailto:admin@example.org`. Для email префикс добавляется автоматически.
+
+Ключи создаются на месте без Node.js и сетевых запросов. Установщик включает пакеты `python3-cryptography` и `python3-dotenv`. Команда заполняет пустые поля, сохраняет остальные переменные и выставляет права `600`. Значения ключей в терминал не выводятся. Не добавляй файл в Git.
+
+Повторный запуск сохраняет действующую пару. Если остался только один ключ или пара повреждена, команда остановится без записи. Восстанови исходные ключи из резервной копии, чтобы сохранить подписки. Передай переменные серверному сервису через Compose. Приложение получит их при следующем создании контейнера. Сама команда деплой не запускает.
+
 ## 4. Настроить GitHub Secrets
 
 Выполняй **на VPS**:
@@ -213,6 +237,7 @@ git push
 | `sudo vpsctl project add NAME --repo OWNER/REPO --port PORT` | Добавляет без вопросов | root |
 | `sudo vpsctl github configure [NAME]` | Загружает deployment Secrets | root, авторизация `gh` |
 | `sudo vpsctl registry login [LOGIN]` | Входит в GHCR для `deploy` | root |
+| `vpsctl vapid [--subject КОНТАКТ]` | Записывает ключи Web Push в .env проекта | Чтение .env и запись в его каталог |
 | `vpsctl workflow [NAME] --output FILE` | Сохраняет workflow | Чтение метаданных, запись в выбранный файл |
 | `vpsctl status` | Показывает проекты и `docker ps` | Для контейнеров нужен доступ к Docker |
 | `sudo vpsctl doctor` | Проверяет Docker, Compose, Caddy и GHCR | Рекомендуется root |
@@ -312,7 +337,7 @@ sudo docker compose -p myapp -f compose.yaml -f .vpskit.images.yaml logs --tail 
 На Linux или в WSL:
 
 ```bash
-# Только для среды разработки/тестов: требуется PyYAML
+# Зависимости для разработки и тестов
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt

@@ -272,6 +272,165 @@ def write_secret(p, data):
         out.write(data)
 
 
+def vapid_env():
+    """current resolves to releases/<sha>. Keep the release's .env symlink intact."""
+    cwd = Path.cwd()
+    apps = APPS_DIR.resolve()
+    if cwd.is_relative_to(apps):
+        parts = cwd.relative_to(apps).parts
+        if parts and VALID_SLUG.fullmatch(parts[0]) and (PROJECT_DIR / f'{parts[0]}.json').is_file():
+            base = apps / parts[0]
+            shared = base / 'shared'
+            if shared.is_symlink() or not shared.is_dir():
+                error(f'проверь каталог {shared}.')
+            if cwd in (base, shared) or parts[1:2] == ('releases',):
+                return shared / '.env'
+    return cwd / '.env'
+
+
+def vapid_subject(value):
+    if re.fullmatch(r'(?:mailto:)?[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9.-]+', value):
+        return 'mailto:' + value.removeprefix('mailto:')
+    if re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._~/-]*)?', value):
+        return value
+    error('укажи контактный email или HTTPS-адрес в VAPID_SUBJECT либо через --subject.')
+
+
+def vapid_content(text, subject):
+    import base64
+    import io
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from dotenv.parser import parse_stream
+    except ImportError:
+        error('для Web Push установи зависимости: sudo apt install python3-cryptography python3-dotenv')
+
+    def encode(data):
+        return base64.urlsafe_b64encode(data).decode('ascii').rstrip('=')
+
+    public, private, contact = 'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_SUBJECT'
+    values = {}
+    lines = []
+    positions = {}
+    bom = '\ufeff' if text.startswith('\ufeff') else ''
+    # Parse without evaluating or interpolating any existing project variables.
+    for item in parse_stream(io.StringIO(text[len(bom):])):
+        line = item.original.string
+        if item.error:
+            error(f'не удалось разобрать .env, строка {item.original.line}. Файл не изменён.')
+        if item.key in (public, private, contact):
+            if item.key in positions:
+                error(f'{item.key} встречается в .env несколько раз. Удали дубликаты.')
+            positions[item.key] = len(lines)
+            if item.value is None:
+                error(f'проверь формат {item.key} в .env. Ожидается строка ИМЯ=значение.')
+            # python-dotenv treats a comment after an empty assignment as a value.
+            if item.value and not re.match(r'[ \t]+#', line.partition('=')[2]):
+                values[item.key] = item.value
+        lines.append(line)
+
+    if (public in values) != (private in values):
+        error('в .env есть только один ключ VAPID. Восстанови полную пару из резервной копии.')
+    if public in values:
+        try:
+            raw = base64.urlsafe_b64decode(values[private] + '=')
+            if len(raw) != 32 or encode(raw) != values[private]:
+                raise ValueError
+            key = ec.derive_private_key(int.from_bytes(raw, 'big'), ec.SECP256R1())
+        except ValueError:
+            error('некорректный VAPID_PRIVATE_KEY. Файл не изменён.')
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+    point = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    if public in values and values[public] != encode(point):
+        error('ключи VAPID не совпадают. Файл не изменён.')
+
+    if contact in values:
+        if not values[contact].startswith(('mailto:', 'https://')):
+            error('добавь префикс mailto: или https:// к VAPID_SUBJECT в .env.')
+        if subject is not None and vapid_subject(subject) != values[contact]:
+            error('VAPID_SUBJECT уже задан. Для изменения контакта отредактируй .env.')
+        subject = values[contact]
+    elif subject is None:
+        if not is_interactive():
+            error('укажи контакт: vpsctl vapid --subject admin@example.com')
+        subject = ask('Контакт для Web Push (email или HTTPS-адрес)')
+    subject = vapid_subject(subject)
+    newline = '\r\n' if '\r\n' in text else '\n'
+    additions = []
+    secret = encode(key.private_numbers().private_value.to_bytes(32, 'big'))
+    for name, value in [(public, encode(point)), (private, secret), (contact, subject)]:
+        if name in values:
+            continue
+        if name in positions:
+            i = positions[name]
+            prefix, _, tail = lines[i].partition('=')
+            tail = re.sub(r"""^([ \t]*)(?:''|"")""", r'\1', tail)
+            if tail.startswith('#'):
+                tail = ' ' + tail
+            lines[i] = prefix + '=' + value + tail
+        else:
+            additions.append(name + '=' + value + newline)
+    result = ''.join(lines)
+    if additions and result and not result.endswith('\n'):
+        result += newline
+    return bom + result + ''.join(additions)
+
+
+def vapid_generate(a):
+    import fcntl
+    import stat
+    import tempfile
+
+    path = vapid_env()
+    # Lock the directory, since replacing .env also replaces its inode.
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            owner = os.fstat(directory)
+            text = ''
+            version = None
+        else:
+            with os.fdopen(fd, encoding='utf-8', newline='') as src:
+                owner = os.fstat(fd)
+                if not stat.S_ISREG(owner.st_mode):
+                    error(f'{path} должен быть обычным файлом.')
+                version = (owner.st_ino, owner.st_ctime_ns)
+                text = src.read()
+        updated = vapid_content(text, a.subject)
+        # An editor may have saved .env while the contact prompt was open.
+        try:
+            current = path.lstat()
+            unchanged = version == (current.st_ino, current.st_ctime_ns)
+        except FileNotFoundError:
+            unchanged = version is None
+        if not unchanged:
+            error(f'{path} изменился во время ввода. Повтори команду.')
+        if updated == text and stat.S_IMODE(owner.st_mode) == 0o600:
+            print(f'VAPID уже настроен. Файл {path} не изменён.')
+            return
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.env.', delete=False) as tmp:
+            try:
+                tmp.write(updated.encode('utf-8'))
+                tmp.flush()
+                if os.geteuid() == 0:
+                    os.fchown(tmp.fileno(), owner.st_uid, owner.st_gid)
+                os.fchmod(tmp.fileno(), 0o600)
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    except UnicodeDecodeError:
+        error(f'проверь кодировку {path}. Ожидается UTF-8.')
+    finally:
+        os.close(directory)
+    print(f'VAPID настроен в {path}. Пересоздай контейнер приложения, чтобы применить изменения.')
+
+
 def project_add(a):
     needs_root()
     slug, repo = a.slug, normalize_repo(a.repo)
@@ -713,6 +872,14 @@ sudo vpsctl project rm myapp --no-confirm
     rm.add_argument('slug', help='имя проекта на VPS')
     rm.add_argument('--no-confirm', action='store_true', help='удалить без запроса подтверждения')
     rm.set_defaults(fn=project_rm)
+    vapid = parser(sub, 'vapid', 'Записать ключи Web Push в .env проекта',
+                   'Запусти из каталога проекта. Для приложений vps-kit используется shared/.env.\n'
+                   'Существующие ключи сохраняются. Без контакта в .env команда спросит его в терминале.',
+                   '''cd /opt/apps/myapp
+sudo vpsctl vapid
+vpsctl vapid --subject admin@example.com''', ('vapid',))
+    vapid.add_argument('--subject', metavar='КОНТАКТ', help='email, mailto: или HTTPS-адрес для VAPID_SUBJECT')
+    vapid.set_defaults(fn=vapid_generate)
     wf = parser(sub, 'workflow', 'Сгенерировать GitHub Actions workflow',
                 'Генерирует YAML для репозитория приложения. С именем проекта без --output выводит только YAML в stdout.\nБез имени в терминале предлагает выбрать проект. Сам не делает commit/push и не запускает деплой.',
                 '''Примеры:
