@@ -772,6 +772,122 @@ def show_status(_):
         print(result.stdout, end='')
 
 
+UPDATE_URL = 'https://raw.githubusercontent.com/MorkovnySok/vps-kit/master/install.sh'
+INSTALL_PREFIX = Path('/usr/local')
+# Only replace known programs. Install the CLI last, after its dependencies.
+UPDATE_FILES = {
+    'EXTRACTOR_SCRIPT': ('libexec/vps-kit/extract-bundle.py', 0o755),
+    'RECEIVER_SCRIPT': ('libexec/vps-kit/receive-deploy', 0o755),
+    'VPN_SCRIPT': ('libexec/vps-kit/vpskit_vpn.py', 0o644),
+    'VPSCTL_SCRIPT': ('bin/vpsctl', 0o755),
+}
+
+
+def download_update():
+    result = subprocess.run(
+        ['curl', '-q', '--fail', '--silent', '--show-error', '--proto', '=https',
+         '--connect-timeout', '10', '--max-time', '60', '--max-filesize', '2097152', UPDATE_URL],
+        stdout=subprocess.PIPE)
+    if result.returncode:
+        error('не удалось скачать обновление vps-kit с GitHub. Проверь подключение к сети.')
+    return result.stdout
+
+
+def update_files(bundle):
+    """Read the generated heredocs as data. Never execute the downloaded installer."""
+    import hashlib
+
+    # HTTPS authenticates the source. The build checksum detects truncated or corrupt data.
+    body, marker, digest = bundle.rpartition(b'# vps-kit-update-v1 ')
+    if not marker:
+        error('в master пока нет совместимого установщика vps-kit. Файлы не изменены.')
+    if hashlib.sha256(body).hexdigest().encode() != digest.strip():
+        error('контрольная сумма установщика не совпадает. Файлы не изменены.')
+
+    files = {}
+    for delimiter, (relative, mode) in UPDATE_FILES.items():
+        header = f"\ncat > /usr/local/{relative} <<'{delimiter}'\n".encode()
+        end = f'\n{delimiter}\n'.encode()
+        if body.count(header) != 1 or body.count(end) != 1:
+            error(f'неверный формат обновления для {relative}.')
+        data, found, _ = body.partition(header)[2].partition(end)
+        if not found or not data.strip():
+            error(f'пустой или неполный файл {relative}.')
+        data += b'\n'  # Match the final newline written by the installer heredoc.
+        if delimiter == 'RECEIVER_SCRIPT':
+            if subprocess.run(['bash', '-n'], input=data, stderr=subprocess.DEVNULL).returncode:
+                error(f'синтаксическая ошибка в {relative}.')
+        else:
+            try:
+                compile(data, relative, 'exec')
+            except (SyntaxError, ValueError):
+                error(f'не удалось проверить {relative}. Проверь версию Python.')
+        files[INSTALL_PREFIX / relative] = (data, mode)
+    return files
+
+
+def replace_programs(changes):
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+
+    # Stage on the same filesystem as each destination. Hard links keep the original
+    # files (including permissions) available for rollback until all renames succeed.
+    with ExitStack() as stack:
+        staged = []
+        for path, (data, mode) in changes.items():
+            temp = Path(stack.enter_context(TemporaryDirectory(prefix='.vpskit-', dir=path.parent)))
+            new = temp / 'new'
+            new.write_bytes(data)
+            new.chmod(mode)
+            old = temp / 'old'
+            os.link(path, old)
+            staged.append((path, new, old))
+        replaced = []
+        try:
+            for path, new, old in staged:
+                os.replace(new, path)
+                replaced.append((path, old))
+        except (OSError, KeyboardInterrupt):
+            for path, old in reversed(replaced):
+                os.replace(old, path)
+            raise
+
+
+def self_update(a):
+    import fcntl
+    import stat
+
+    if not a.check:
+        needs_root()
+    lib = INSTALL_PREFIX / 'libexec/vps-kit'
+    if not lib.is_dir():
+        error('установи vps-kit через install.sh перед обновлением.')
+    lock = os.open(lib, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            error('другое обновление vps-kit уже выполняется.')
+        files = update_files(download_update())
+        changes = {}
+        for path, (data, mode) in files.items():
+            if path.is_symlink() or not path.is_file():
+                error(f'проверь установку vps-kit: ожидался обычный файл {path}.')
+            if path.read_bytes() != data or stat.S_IMODE(path.stat().st_mode) != mode:
+                changes[path] = (data, mode)
+        if not changes:
+            print('Уже установлена актуальная версия vps-kit.')
+            return
+        print('Изменённые файлы: ' + ', '.join(path.name for path in changes))
+        if a.check:
+            print('Доступно обновление. Установить: sudo vpsctl update')
+            return
+        replace_programs(changes)
+        print('vps-kit обновлён из master. Проекты и настройки сохранены.')
+    finally:
+        os.close(lock)
+
+
 def doctor(_):
     failed = False
     for name, cmd in [('Docker', ['docker', 'info', '--format', '{{.ServerVersion}}']),
@@ -812,6 +928,7 @@ def build_parser():
   sudo vpsctl project add             Мастер добавления проекта
   vpsctl help project add             Подробная справка по добавлению
   sudo vpsctl vpn setup               Личная VPN для телефона и ПК
+  sudo vpsctl update                  Обновить vps-kit из master
 
 После добавления проекта на VPS:
   1. sudo nano /opt/apps/myapp/shared/.env
@@ -821,7 +938,7 @@ def build_parser():
   5. vpsctl workflow myapp --output deploy-myapp.yml
 Скопируй workflow в репозиторий приложения как .github/workflows/deploy.yml.
 
-Права root: project add/rm, github configure, registry login, vpn. Для doctor рекомендуется sudo.
+Права root: update (кроме --check), project add/rm, github configure, registry login, vpn. Для doctor рекомендуется sudo.
 Любая команда: --help или vpsctl help <команда>. Ctrl+C отменяет интерактивный ввод.
 Без терминала команды не задают вопросов; укажи все обязательные параметры.''')
     sub = ap.add_subparsers(dest='command', title='Команды', metavar='КОМАНДА')
@@ -872,6 +989,12 @@ sudo vpsctl project rm myapp --no-confirm
     rm.add_argument('slug', help='имя проекта на VPS')
     rm.add_argument('--no-confirm', action='store_true', help='удалить без запроса подтверждения')
     rm.set_defaults(fn=project_rm)
+    update = parser(sub, 'update', 'Обновить vps-kit из master',
+                    'Загружает файлы утилиты из MorkovnySok/vps-kit на GitHub.\n'
+                    'Сохраняет проекты, .env и настройки сервера. Не перезапускает контейнеры.',
+                    'vpsctl update --check\nsudo vpsctl update', ('update',))
+    update.add_argument('--check', action='store_true', help='проверить наличие изменений без установки и sudo')
+    update.set_defaults(fn=self_update)
     vapid = parser(sub, 'vapid', 'Записать ключи Web Push в .env проекта',
                    'Запусти из каталога проекта. Для приложений vps-kit используется shared/.env.\n'
                    'Существующие ключи сохраняются. Без контакта в .env команда спросит его в терминале.',

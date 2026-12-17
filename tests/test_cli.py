@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """CLI regression tests. Run on Linux/WSL; no VPS, Docker daemon or GitHub access."""
+from contextlib import redirect_stdout
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -15,6 +17,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -122,7 +125,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((self.p/'apps/myapp/shared/.env').exists())
 
     def test_help_topics_and_no_terminal(self):
-        for topic in [(), ('vapid',), ('project',), ('project', 'add'), ('workflow',), ('github',),
+        for topic in [(), ('update',), ('vapid',), ('project',), ('project', 'add'), ('workflow',), ('github',),
                       ('github', 'configure'), ('registry',), ('registry', 'login'), ('status',), ('doctor',)]:
             result = self.cli('help', *topic)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -384,6 +387,100 @@ class CliTests(unittest.TestCase):
             t.answer(prompt, answer)
         self.assertEqual(t.finish(), 0, t.output.decode())
         self.assertEqual(json.loads((self.p/'projects/myapp.json').read_text())['domain'], 'app.example.com')
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        with mock.patch.object(sys, 'path', [str(ROOT / 'src'), *sys.path]):
+            import vpsctl
+        self.cli = vpsctl
+        temp = tempfile.TemporaryDirectory(prefix='vpskit-update-')
+        self.addCleanup(temp.cleanup)
+        self.prefix = Path(temp.name)
+        self.bundle = (ROOT / 'install.sh').read_bytes()
+        self.download = self.prefix / 'download.sh'
+        self.download.write_bytes(self.bundle)
+        self.programs = []
+        for relative, _ in vpsctl.UPDATE_FILES.values():
+            path = self.prefix / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('previous version')
+            self.programs.append(path)
+        curl = self.prefix / 'bin/curl'
+        curl.write_text('#!/bin/bash\nset -eu\n[[ "${!#}" == "' + vpsctl.UPDATE_URL + '" ]]\n[[ -f "$BUNDLE" ]] || exit 22\ncat "$BUNDLE"\n')
+        curl.chmod(0o755)
+        for patch in (mock.patch.object(vpsctl, 'INSTALL_PREFIX', self.prefix),
+                      mock.patch.dict(os.environ, VPSKIT_ALLOW_NONROOT='1', BUNDLE=str(self.download),
+                                      PATH=f'{curl.parent}:' + os.environ['PATH'])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def update(self, *args):
+        output = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['vpsctl', 'update', *args]), redirect_stdout(output):
+            self.assertEqual(self.cli.main(), 0)
+        return output.getvalue()
+
+    def assert_unchanged(self):
+        for path in self.programs:
+            self.assertEqual(path.read_text(), 'previous version')
+        self.assertFalse(list(self.prefix.rglob('.vpskit-*')))
+
+    def test_check_apply_and_repeat(self):
+        with mock.patch.object(self.cli, 'needs_root', side_effect=AssertionError):
+            self.assertIn('sudo vpsctl update', self.update('--check'))
+        self.assert_unchanged()
+        self.assertIn('обновлён', self.update())
+        for delimiter, (relative, mode) in self.cli.UPDATE_FILES.items():
+            path = self.prefix / relative
+            code = self.bundle.split(f"<<'{delimiter}'\n".encode(), 1)[1].split(f'\n{delimiter}\n'.encode(), 1)[0]
+            self.assertEqual(path.read_bytes(), code + b'\n')
+            self.assertEqual(path.stat().st_mode & 0o777, mode)
+        env = dict(os.environ, VPSKIT_LIBEXEC=str(self.prefix / 'libexec/vps-kit'))
+        for topic in ['update', 'vapid']:
+            subprocess.run([self.prefix / 'bin/vpsctl', 'help', topic], env=env, capture_output=True, check=True)
+        with mock.patch('os.replace', side_effect=AssertionError):
+            self.assertIn('актуальная', self.update())
+
+    def test_rejects_bad_download_before_replacing_anything(self):
+        body, marker, _ = self.bundle.rpartition(b'# vps-kit-update-v1 ')
+        broken = body.replace(b'import argparse', b'import :', 1)
+        for invalid in [b'<html>error</html>', body, self.bundle.replace(b'import argparse', b'import os', 1),
+                        broken + marker + hashlib.sha256(broken).hexdigest().encode()]:
+            self.download.write_bytes(invalid)
+            with self.assertRaises(SystemExit):
+                self.update()
+            self.assert_unchanged()
+        self.download.unlink()
+        with self.assertRaisesRegex(SystemExit, 'скачать'):
+            self.update()
+        self.assert_unchanged()
+
+    def test_rolls_back_after_partial_failure(self):
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if dst == self.programs[1]:
+                raise OSError('simulated failure')
+            replace(src, dst)
+
+        with mock.patch('os.replace', side_effect=fail_second), self.assertRaisesRegex(SystemExit, 'simulated failure'):
+            self.update()
+        self.assert_unchanged()
+
+    def test_refuses_symlink_and_requires_root(self):
+        with mock.patch.dict(os.environ, VPSKIT_ALLOW_NONROOT='0'), mock.patch('os.geteuid', return_value=1000):
+            with self.assertRaisesRegex(SystemExit, 'sudo'):
+                self.update()
+        self.assert_unchanged()
+        target = self.prefix / 'shared.env'
+        target.write_text('preserve')
+        self.programs[-1].unlink()
+        self.programs[-1].symlink_to(target)
+        with self.assertRaisesRegex(SystemExit, 'обычный файл'):
+            self.update()
+        self.assertEqual(target.read_text(), 'preserve')
+        self.assertTrue(self.programs[-1].is_symlink())
 
 
 class DeploymentTests(unittest.TestCase):
